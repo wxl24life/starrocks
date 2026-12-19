@@ -28,6 +28,7 @@
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage_primitive/chunk_iterator.h"
+#include "types/json_value.h"
 
 namespace starrocks {
 
@@ -213,6 +214,28 @@ TEST_F(SegmentStreamConverterTest, LightSchemaChangeReadsOldAndNewSegmentsAfterT
     dropped_middle->set_is_nullable(true);
     old.mutable_column()->SwapElements(1, 3);
     old.mutable_column()->SwapElements(2, 3);
+    // Drop and re-add both complex columns under the same names but different top-level UIDs.
+    // Historical segments deliberately contain non-null values which must not become visible.
+    auto add_complex_columns = [](TabletSchemaPB* schema, int first_uid) {
+        auto* json = schema->add_column();
+        json->set_unique_id(first_uid);
+        json->set_name("payload");
+        json->set_type("JSON");
+        json->set_is_nullable(true);
+        auto* array = schema->add_column();
+        array->set_unique_id(first_uid + 1);
+        array->set_name("items");
+        array->set_type("ARRAY");
+        array->set_is_nullable(true);
+        auto* element = array->add_children_columns();
+        element->set_unique_id(20);
+        element->set_name("element");
+        element->set_type("INT");
+        element->set_is_nullable(true);
+        element->set_length(4);
+    };
+    add_complex_columns(&old, 5);
+    add_complex_columns(current, 7);
     source.add_rowsets()->set_id(1);
     (*source.mutable_rowset_to_schema())[1] = old.id();
     TabletMetadataPB target;
@@ -220,6 +243,8 @@ TEST_F(SegmentStreamConverterTest, LightSchemaChangeReadsOldAndNewSegmentsAfterT
     target.mutable_schema()->set_id(902102);
     target.mutable_schema()->mutable_column(1)->set_unique_id(1);
     target.mutable_schema()->mutable_column(2)->set_unique_id(2);
+    target.mutable_schema()->mutable_column(3)->set_unique_id(4);
+    target.mutable_schema()->mutable_column(4)->set_unique_id(5);
     std::unordered_map<uint32_t, uint32_t> mapping;
     std::unordered_set<uint32_t> dropped_uids;
     ASSERT_OK(lake::build_light_schema_change_uid_map(source, target, &mapping, &dropped_uids));
@@ -241,6 +266,9 @@ TEST_F(SegmentStreamConverterTest, LightSchemaChangeReadsOldAndNewSegmentsAfterT
             if (historical) chunk->columns()[1]->as_mutable_ptr()->append_datum(Datum(600 + row));
             chunk->columns()[historical ? 2 : 1]->as_mutable_ptr()->append_datum(Datum(100 + row));
             chunk->columns()[historical ? 3 : 2]->as_mutable_ptr()->append_datum(Datum(900 + row));
+            auto json = JsonValue::from_int(200 + row);
+            chunk->columns()[historical ? 4 : 3]->as_mutable_ptr()->append_datum(Datum(&json));
+            chunk->columns()[historical ? 5 : 4]->as_mutable_ptr()->append_datum(Datum(DatumArray{Datum(300 + row)}));
         }
         ASSERT_OK(writer.append_chunk(*chunk));
         uint64_t size, index_size, footer_position;
@@ -261,8 +289,19 @@ TEST_F(SegmentStreamConverterTest, LightSchemaChangeReadsOldAndNewSegmentsAfterT
         ASSIGN_OR_ABORT(auto iterator, segment->new_iterator(read_schema, options));
         auto result = ChunkFactory::new_chunk(read_schema, 2);
         ASSERT_OK(iterator->get_next(result.get()));
+        auto check_complex_columns = [historical](const auto& rows, int row) {
+            auto values = rows->get(row);
+            ASSERT_EQ(historical, values[3].is_null());
+            ASSERT_EQ(historical, values[4].is_null());
+            if (!historical) {
+                EXPECT_EQ(200 + row, values[3].get_json()->get_int().value());
+                ASSERT_EQ(1, values[4].get_array().size());
+                EXPECT_EQ(300 + row, values[4].get_array()[0].get_int32());
+            }
+        };
         ASSERT_EQ(2, result->num_rows());
         for (int row = 0; row < 2; ++row) {
+            check_complex_columns(result, row);
             EXPECT_EQ(row, result->get(row)[0].get_int32());
             EXPECT_EQ(100 + row, result->get(row)[1].get_int32());
             EXPECT_EQ(historical ? 7 : 900 + row, result->get(row)[2].get_int32());
@@ -301,7 +340,7 @@ TEST_F(SegmentStreamConverterTest, LightSchemaChangeReadsOldAndNewSegmentsAfterT
         size_t footer_hint = 4096;
         ASSERT_OK(Segment::parse_segment_footer(first_hop_input.get(), &first_hop_footer, &footer_hint, nullptr)
                           .status());
-        ASSERT_EQ(historical ? 2 : 3, first_hop_footer.columns_size());
+        ASSERT_EQ(historical ? 2 : 5, first_hop_footer.columns_size());
         EXPECT_EQ(0, first_hop_footer.columns(0).column_id());
         EXPECT_EQ(historical ? 2 : 1, first_hop_footer.columns(1).column_id());
         ASSIGN_OR_ABORT(auto first_hop_bytes, first_hop_input->read_all());
@@ -322,7 +361,8 @@ TEST_F(SegmentStreamConverterTest, LightSchemaChangeReadsOldAndNewSegmentsAfterT
             EXPECT_EQ(row, second_result->get(row)[0].get_int32());
             EXPECT_EQ(100 + row, second_result->get(row)[1].get_int32());
             EXPECT_EQ(historical ? 7 : 900 + row, second_result->get(row)[2].get_int32());
-            EXPECT_TRUE(second_result->get(row)[3].is_null());
+            check_complex_columns(second_result, row);
+            EXPECT_TRUE(second_result->get(row)[5].is_null());
         }
         second_iterator->close();
         auto incomplete = mapping;
